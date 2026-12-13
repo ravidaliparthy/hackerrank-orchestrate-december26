@@ -11,12 +11,13 @@
 2. [System Architecture](#2-system-architecture)
 3. [Data Model & Join Relationships](#3-data-model--join-relationships)
 4. [Temporal Leakage & Guardrail Design](#4-temporal-leakage--guardrail-design)
-5. [End-to-End Agent Execution Flow](#5-end-to-end-agent-execution-flow)
-6. [Repository Structure](#6-repository-structure)
-7. [Quick Start & Setup](#7-quick-start--setup)
-8. [Running the Agent & Evaluator](#8-running-the-agent--evaluator)
-9. [Evaluation Results & Telemetry](#9-evaluation-results--telemetry)
-10. [Packaging & Submission](#10-packaging--submission)
+5. [Theoretical & Mathematical Foundations](#5-theoretical--mathematical-foundations)
+6. [End-to-End Agent Execution Flow](#6-end-to-end-agent-execution-flow)
+7. [Repository Structure](#7-repository-structure)
+8. [Quick Start & Setup](#8-quick-start--setup)
+9. [Running the Agent & Evaluator](#9-running-the-agent--evaluator)
+10. [Evaluation Results & Telemetry](#10-evaluation-results--telemetry)
+11. [Packaging & Submission](#11-packaging--submission)
 
 ---
 
@@ -137,7 +138,48 @@ flowchart LR
 
 ---
 
-## 5. End-to-End Agent Execution Flow
+## 5. Theoretical & Mathematical Foundations
+
+This system combines **statistical inference**, **constrained optimization**, and **neuro-symbolic verification** so that every budget decision is mathematically sound rather than heuristic.
+
+### 5.1 Ratio Aggregation & Avoiding Simpson's Paradox
+When an ad runs across multiple deliveries $i \in \{1, \dots, k\}$ within a scope or A/B arm, **averaging ratios** ($\frac{1}{k}\sum \frac{x_i}{n_i}$) introduces bias when sample sizes $n_i$ differ. Instead, we always pool raw counts first:
+
+$$\text{CPA}_{\text{pooled}} = \frac{\sum_{i=1}^k \text{spend}_i}{\sum_{i=1}^k \text{outcomes}_i}, \qquad \hat{p}_{\text{secondary}} = \frac{\sum_{i=1}^k \text{numerator}_i}{\sum_{i=1}^k \text{denominator}_i} \times 100\%$$
+
+### 5.2 Primary Objective Formulations
+Each request specifies one of three economic objectives:
+- **Cost per Outcome (`cost_per_outcome`)**: Minimize $\frac{\text{Spend}}{\text{Outcomes}}$ (undefined/`null` if $\text{Outcomes} = 0$).
+- **Maximize Confirmed Outcomes (`max_confirmed_outcomes`)**: Maximize $\sum \text{Outcomes}$ subject to spend caps and secondary limits.
+- **Net Contribution (`net_value`)**: Maximize economic profit after unit value and per-order incentives:
+  $$\text{Net Value} = \text{Outcomes} \times (\text{outcome\_value\_usd} - \text{incentive\_cost\_usd}) - \text{Spend}$$
+
+### 5.3 Uncertainty Quantification (Wilson Score Interval)
+In small cohorts (e.g., $n = 25$ installs), a raw rate like $1/25 = 4\%$ has substantial sampling variance. In `compute_scope_metrics_summary`, we compute a **95% Wilson Score Confidence Interval** (rather than a naive Wald interval, which breaks near $0\%$ or $100\%$):
+
+$$\text{CI}_{95\%} = \frac{\hat{p} + \frac{z^2}{2n} \pm z\sqrt{\frac{\hat{p}(1-\hat{p})}{n} + \frac{z^2}{4n^2}}}{1 + \frac{z^2}{n}}, \quad z = 1.96$$
+
+This lets the agent see when a passing variant sits dangerously close to the secondary limit ceiling and reason about uncertainty.
+
+### 5.4 A/B Hypothesis Testing (Two-Proportion Z-Test & Fisher's Exact Test)
+For completed A/B comparisons (`ab_tools.py`), `run_ab_analysis` evaluates whether differences between Control ($A$) and Treatment ($B$) are statistically significant rather than random noise:
+- **Pooled Two-Proportion Z-Test**: Tests $H_0: p_A = p_B$ using the pooled standard error $\text{SE}_{\text{pool}} = \sqrt{\hat{p}(1-\hat{p})(\frac{1}{n_A} + \frac{1}{n_B})}$.
+- **Fisher's Exact Test**: Computes the exact hypergeometric $p$-value from the $2 \times 2$ contingency table, which remains valid even when cell counts are small ($n < 30$).
+- **Unpooled 95% CI for Lift**: Reports $[(\hat{p}_B - \hat{p}_A) \pm 1.96 \cdot \text{SE}_{\text{unpooled}}]$.
+- **Confounding & Power Checks**: Verifies equal spend exposure ($\frac{\min(\text{spend}_A, \text{spend}_B)}{\max(\text{spend}_A, \text{spend}_B)} \ge 0.90$) and flags underpowered tests ($n < 30$ or non-significant small effects) so the agent proposes a properly powered follow-up test instead of overclaiming.
+
+### 5.5 Constrained Budget Allocation & Neuro-Symbolic Verification
+Conceptually, the allocation problem is a **bounded knapsack / constrained resource allocation**:
+- **Decision variables**: $a_{v,s} \ge 0$ (USD allocated to variant $v$ in scope $s$) and $u \ge 0$ (unallocated budget).
+- **Hard constraints**:
+  1. $\sum_{v,s} a_{v,s} + u = B$ (exact budget reconciliation).
+  2. $a_{v,s} = 0$ if $\text{eligible}(s) \neq 1$, $\text{ad\_source}(v) \neq \text{campaign}$, or secondary metric is `pending` / fails limit.
+  3. $\sum_v a_{v,s} \le \text{cap}(s)$ and $a_{v,s} \le \text{ad\_limit}(v,s)$.
+- **Why Neuro-Symbolic?**: Pure optimization cannot read campaign briefs, inspect video keyframes, or design A/B tests; pure LLMs occasionally hallucinate arithmetic or violate caps. Combining an **LLM/VLM planner** with a **deterministic constraint verifier + repair loop** achieves both semantic reasoning and 100% invariant compliance.
+
+---
+
+## 6. End-to-End Agent Execution Flow
 
 ```mermaid
 sequenceDiagram
@@ -165,7 +207,7 @@ sequenceDiagram
 
 ---
 
-## 6. Repository Structure
+## 7. Repository Structure
 
 ```text
 .
@@ -204,7 +246,7 @@ sequenceDiagram
 
 ---
 
-## 7. Quick Start & Setup
+## 8. Quick Start & Setup
 
 ### Prerequisites
 - Python **3.9+**
@@ -227,7 +269,7 @@ cp code/.env.example .env
 
 ---
 
-## 8. Running the Agent & Evaluator
+## 9. Running the Agent & Evaluator
 
 ### Run on the 37 Sample Requests
 ```bash
@@ -261,7 +303,7 @@ Outputs:
 
 ---
 
-## 9. Evaluation Results & Telemetry
+## 10. Evaluation Results & Telemetry
 
 ### Sample Validation (`37` Worked Cases)
 - **`validate_plan` on `dataset/sample_output.csv`**: **37 / 37 (100.0%)**
@@ -278,7 +320,7 @@ Outputs:
 
 ---
 
-## 10. Packaging & Submission
+## 11. Packaging & Submission
 
 All three required deliverables are verified at the repository root:
 1. **`output.csv`** — 500 scored campaign plans generated by `code/main.py`.
