@@ -177,6 +177,21 @@ Conceptually, the allocation problem is a **bounded knapsack / constrained resou
   3. $\sum_v a_{v,s} \le \text{cap}(s)$ and $a_{v,s} \le \text{ad\_limit}(v,s)$.
 - **Why Neuro-Symbolic?**: Pure optimization cannot read campaign briefs, inspect video keyframes, or design A/B tests; pure LLMs occasionally hallucinate arithmetic or violate caps. Combining an **LLM/VLM planner** with a **deterministic constraint verifier + repair loop** achieves both semantic reasoning and 100% invariant compliance.
 
+### 5.6 Multimodal Video & Creative Grounding
+When a request asks for creative edits or video hook improvements, the agent combines quantitative segment telemetry with visual VLM inspection:
+- **Segment Drop-Off Rate**: $\text{DropOff}_j = \frac{\text{playbacks\_at\_start}_j - \text{playbacks\_at\_end}_j}{\text{playbacks\_at\_start}_j} \times 100\%$
+- **Segment CTA Engagement**: $\text{CTA\_per\_100}_j = \frac{\text{cta\_clicks}_j}{\text{playbacks\_at\_start}_j} \times 100$
+- **Visual Grounding**: OpenCV extracts evenly spaced keyframes from `.mp4` assets with exact timestamps (`MM:SS`), allowing the VLM to verify what product, UI, or scene appears in high-engagement windows before proposing an opening cut.
+
+### 5.7 Worked Example: From Raw Counts to Validated Plan
+Suppose a client has **$B = \$180$**, objective **`cost_per_outcome`**, and secondary limit **`seven_day_uninstall_rate <= 10%`**:
+1. **Filter by `as_of`**: Any report with `reported_on > as_of` or `settles_on > as_of` is marked `pending` (`null`) and excluded from funding.
+2. **Evaluate candidates**:
+   - *Ad A (Video, Market 1)*: $\$72$ spend, $12$ orders $\rightarrow \text{CPA} = \$6.00$; uninstalls $3/25 = 12.0\%$ (**fails** $\le 10\%$).
+   - *Ad B (Text, Market 1)*: $\$72$ spend, $8$ orders $\rightarrow \text{CPA} = \$9.00$; uninstalls $1/25 = 4.0\%$ (**passes** $\le 10\%$, Wilson 95% CI: $[0.71\%, 19.54\%]$); `ad_limit` cap $= \$55$.
+   - *Ad A (Video, Market 2)*: $\$90$ spend, $15$ orders $\rightarrow \text{CPA} = \$6.00$; uninstalls $1/30 = 3.33\%$ (**passes** $\le 10\%$); `scope` cap $= \$110$.
+3. **Allocate & Reconcile**: Fund Ad B in Market 1 (`$55`) and Ad A in Market 2 (`$110`), leaving `unallocated_budget_usd = $15` (`55 + 110 + 15 = 180`), and propose a follow-up test using the highest-CTA video segment timestamp.
+
 ---
 
 ## 6. End-to-End Agent Execution Flow
