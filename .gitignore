@@ -1,0 +1,24 @@
+# Secrets & environment
+.env
+code/.env
+
+# Generated submission & scratch outputs
+output.csv
+code.zip
+chat_transcript.zip
+agent-trace.zip
+agent-trace/
+log.txt
+submission-stage/
+sample_run_output.csv
+sample_run_tmp.csv
+test_gemma*.csv
+test_ollama*.csv
+
+# Caches & traces
+code/.cache/
+code/traces/
+__pycache__/
+*.pyc
+.venv/
+venv/
