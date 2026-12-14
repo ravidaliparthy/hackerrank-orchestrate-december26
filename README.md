@@ -23,20 +23,25 @@
 
 ## 1. What This Project Does (Beginner Overview)
 
-Imagine a marketing agency managing **30 client campaigns**. Each client asks a specific question on a decision date (`as_of`), such as:
-- *"I have \$180 left. Which ads and cities should I fund to get the cheapest fulfilled orders while keeping 7-day app uninstalls at or below 10%?"*
-- *"Should I trust this A/B test, or propose a new video-opening test with exact timestamps?"*
+### The Big Picture (In Plain English)
+Imagine you are a marketing manager on budget review day with **30 different client brands** (like Starbucks, IKEA, Nike, and Target). A client walks in and says:
+> *"I have **\$180** left to spend today (`as_of = June 5`). Tell me **which ads** to run, **which cities** to run them in, and **how much money** to put on each. Oh—and keep app uninstalls at or below **10%**, check our A/B test, and tell me if we should change our video opening!"*
 
-**Why this is hard (and why simple scripts fail):**
-1. **Clicks lie**: An ad with the most clicks might have high return/uninstall rates or zero fulfilled orders.
-2. **Future data leaks**: Some reports are published *after* `as_of`, or their review window (`settles_on`) hasn't closed yet. Using unsettled data is temporal leakage.
-3. **Hidden limits**: A city (`case_scopes`) might be ineligible or capped at \$77, and a specific ad (`ad_limits`) might have a \$0 hard stop in that city.
-4. **Peer ads**: Competitor/peer ads exist in the catalog for benchmarking—funding one is an automatic failure.
-5. **Visual & video context**: Sometimes the decision depends on what is actually shown in an image or at a specific timestamp (`00:03–00:04`) in a video.
+You have spreadsheets and databases full of ad performance, video clips, and past experiments. That sounds simple—until you hit **5 hidden traps** that trip up both humans and basic scripts:
+1. **Clicks lie**: Ad A gets the most clicks, but nobody actually completes an order—or 18% of users immediately uninstall the app.
+2. **Future data leaks ("Cheating")**: Some reports aren't finished yet on `as_of` (e.g., a 7-day uninstall check finishes on June 8, three days *after* June 5). You **cannot** use tomorrow's results to make today's decision.
+3. **Hidden spending caps**: A city might be closed (`\$0` left) or capped at `\$77`, and a specific ad might be banned in that city (`ad_limits`).
+4. **Competitor ("Peer") ads**: The database contains competitor ads for inspiration. If you accidentally spend your client's money on a competitor's ad, you fail immediately.
+5. **Visual & video clues**: Sometimes the client asks *"Should we change the opening of this video?"*—which requires actually **looking at the video frames** and checking where viewers stop watching.
 
-This repository solves the problem using a **hybrid neuro-symbolic architecture**:
-- **The LLM + VLM** reasons over retrieved evidence, interprets nuances in the client's question, analyzes A/B tests, inspects creatives, and drafts the JSON media plan.
-- **Deterministic Python tools** enforce `as_of` date cutoffs, compute exact raw-count metrics and statistical tests, and validate every mathematical and business invariant before a single row is written to `output.csv`.
+### How Our System Solves It (Creative Brain + Strict Accountant)
+This repository pairs an **AI Planner (LLM + Vision Model)** with a **Strict Deterministic Verifier (Python Math & Rules)**:
+
+| Role | Who Does It | What It Does (Plain English) |
+| --- | --- | --- |
+| **1. The Gatekeeper** | `code/tools/` | Fetches only data dated on or before `as_of`, hides unfinished reports as `pending`, and runs statistical tests. |
+| **2. The Strategist** | `code/agent.py` (LLM + VLM) | Reads the brief, looks at images/videos, weighs risks, decides where every dollar goes, and explains *why* in plain English. |
+| **3. The Accountant** | `code/tools/validator.py` | Checks the AI's math to the penny (`spent + unallocated == budget`), verifies caps and rules, and forces the AI to fix any mistake. |
 
 ---
 
@@ -143,6 +148,8 @@ flowchart LR
 This system combines **statistical inference**, **uncertainty quantification**, **constrained optimization**, and **neuro-symbolic verification** so that every budget decision is mathematically sound, reproducible, and auditable rather than heuristic.
 
 ### 5.1 Ratio Aggregation & Avoiding Simpson's Paradox
+> **In Plain English:** Never average percentages! Always add up the raw totals first, then divide once at the end.
+
 When an ad runs across multiple deliveries $i \in \{1, \dots, k\}$ within a scope or A/B arm, **averaging ratios** ($\frac{1}{k}\sum_{i=1}^k \frac{x_i}{n_i}$) implicitly weights each delivery equally regardless of volume, introducing severe bias when sample sizes $n_i$ or spends $s_i$ differ.
 
 Instead, our retrieval layer (`compute_scope_metrics_summary` and `get_ab_tests`) strictly **pools raw numerators and denominators first**, then divides once:
@@ -162,6 +169,8 @@ Each marketing request specifies one of three economic objectives over a candida
    For **full-budget reservation blocks** (where the client must choose at most one alternative at price $B$), projected whole outcomes are $\left\lfloor B \times \frac{\text{Outcomes}_{v,s}}{\text{Spend}_{v,s}} \right\rfloor$, and the placement is left unallocated if $\text{NetValue} \le 0$.
 
 ### 5.3 Uncertainty Quantification (Wilson Score vs. Wald Interval)
+> **In Plain English:** If an ad has `0` failures out of `5` orders, that doesn't mean it's 100% safe forever—the sample is just tiny! The Wilson Score interval automatically widens the safety margin for small samples (like adding ~2 imaginary passes and ~2 imaginary fails) so we don't get fooled by small-number luck.
+
 In marketing cohorts with small denominators (e.g., $n = 25$ reviewed installs), a point estimate like $\hat{p} = 1/25 = 4.0\%$ has substantial sampling uncertainty.
 
 A naive **Wald interval** ($\hat{p} \pm z\sqrt{\frac{\hat{p}(1-\hat{p})}{n}}$) breaks down near $0\%$ or $100\%$—for example, $0/20 = 0\%$ produces a $[0\%, 0\%]$ interval, falsely implying zero uncertainty. Therefore, `compute_scope_metrics_summary` computes a **95% Wilson Score Confidence Interval**:
@@ -171,6 +180,8 @@ $$\text{CI}_{95\%} = \frac{\hat{p} + \frac{z^2}{2n} \pm z\sqrt{\frac{\hat{p}(1-\
 **Bayesian Interpretation:** The Wilson center $\frac{k + z^2/2}{n + z^2}$ acts like a **Beta-Binomial shrinkage estimator** with a $\text{Beta}(z^2/2, z^2/2) \approx \text{Beta}(1.92, 1.92)$ prior, pulling extreme $0\%$ or $100\%$ rates smoothly toward $50\%$ when $n$ is tiny while converging to $\hat{p}$ as $n \to \infty$. This allows the agent to see when a variant sits close to the secondary limit ceiling and spread budget or flag risk accordingly.
 
 ### 5.4 A/B Hypothesis Testing, Power, & Confounding
+> **In Plain English:** Just because Ad B beat Ad A (`18` orders vs. `12` orders) doesn't prove Ad B is better—it could be a coin-flip fluke, or Ad B might have been given more money, or two things changed at once (e.g., *both* the drink flavor and the number of cups). We run real statistical tests to check whether the win is real and whether the test was fair.
+
 For completed A/B comparisons (`ab_tools.py`), `run_ab_analysis` evaluates whether differences between Control ($A$) and Treatment ($B$) reflect true causal lift rather than sampling noise:
 
 1. **Pooled Two-Proportion Z-Test**: Tests $H_0: p_A = p_B$ against $H_1: p_A \neq p_B$ using the pooled proportion $\hat{p} = \frac{k_A + k_B}{n_A + n_B}$:
@@ -185,6 +196,8 @@ For completed A/B comparisons (`ab_tools.py`), `run_ab_analysis` evaluates wheth
    - **Attribution Isolation**: A specific creative element (e.g., "cup count") is credited *only* when the test holds all other variables (flavor, copy, CTA, audience, placement, dates, spend) fixed; multi-variable changes are reported as full-variant comparisons and paired with a proposed single-variable follow-up test.
 
 ### 5.5 Constrained Budget Allocation & Neuro-Symbolic Verification
+> **In Plain English:** "Neuro-Symbolic" simply means combining **neural AI** (the LLM, which reads briefs and writes strategy) with **symbolic rules** (Python code, which checks every dollar, cap, and date). The AI proposes; the math verifier approves or sends it back to be fixed.
+
 Formally, the budget allocation step is a **constrained resource allocation / bounded knapsack problem**:
 
 - **Decision Variables**: $a_{v,s} \ge 0$ (USD allocated to variant $v$ in scope $s$) and $u \ge 0$ (unallocated budget).
