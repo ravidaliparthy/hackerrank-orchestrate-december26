@@ -140,42 +140,64 @@ flowchart LR
 
 ## 5. Theoretical & Mathematical Foundations
 
-This system combines **statistical inference**, **constrained optimization**, and **neuro-symbolic verification** so that every budget decision is mathematically sound rather than heuristic.
+This system combines **statistical inference**, **uncertainty quantification**, **constrained optimization**, and **neuro-symbolic verification** so that every budget decision is mathematically sound, reproducible, and auditable rather than heuristic.
 
 ### 5.1 Ratio Aggregation & Avoiding Simpson's Paradox
-When an ad runs across multiple deliveries $i \in \{1, \dots, k\}$ within a scope or A/B arm, **averaging ratios** ($\frac{1}{k}\sum \frac{x_i}{n_i}$) introduces bias when sample sizes $n_i$ differ. Instead, we always pool raw counts first:
+When an ad runs across multiple deliveries $i \in \{1, \dots, k\}$ within a scope or A/B arm, **averaging ratios** ($\frac{1}{k}\sum_{i=1}^k \frac{x_i}{n_i}$) implicitly weights each delivery equally regardless of volume, introducing severe bias when sample sizes $n_i$ or spends $s_i$ differ.
+
+Instead, our retrieval layer (`compute_scope_metrics_summary` and `get_ab_tests`) strictly **pools raw numerators and denominators first**, then divides once:
 
 $$\text{CPA}_{\text{pooled}} = \frac{\sum_{i=1}^k \text{spend}_i}{\sum_{i=1}^k \text{outcomes}_i}, \qquad \hat{p}_{\text{secondary}} = \frac{\sum_{i=1}^k \text{numerator}_i}{\sum_{i=1}^k \text{denominator}_i} \times 100\%$$
 
-### 5.2 Primary Objective Formulations
-Each request specifies one of three economic objectives:
-- **Cost per Outcome (`cost_per_outcome`)**: Minimize $\frac{\text{Spend}}{\text{Outcomes}}$ (undefined/`null` if $\text{Outcomes} = 0$).
-- **Maximize Confirmed Outcomes (`max_confirmed_outcomes`)**: Maximize $\sum \text{Outcomes}$ subject to spend caps and secondary limits.
-- **Net Contribution (`net_value`)**: Maximize economic profit after unit value and per-order incentives:
-  $$\text{Net Value} = \text{Outcomes} \times (\text{outcome\_value\_usd} - \text{incentive\_cost\_usd}) - \text{Spend}$$
+**Why this prevents Simpson's Paradox:** Suppose Delivery 1 has $1/5 = 20\%$ failure rate and Delivery 2 has $1/95 = 1.05\%$ failure rate. The naive average of ratios is $\frac{20\% + 1.05\%}{2} = 10.53\%$ (failing a $10\%$ limit), whereas the true pooled rate across the combined cohort is $\frac{2}{100} = 2.00\%$ (easily passing).
 
-### 5.3 Uncertainty Quantification (Wilson Score Interval)
-In small cohorts (e.g., $n = 25$ installs), a raw rate like $1/25 = 4\%$ has substantial sampling variance. In `compute_scope_metrics_summary`, we compute a **95% Wilson Score Confidence Interval** (rather than a naive Wald interval, which breaks near $0\%$ or $100\%$):
+### 5.2 Primary Objective Formulations & Economic Rules
+Each marketing request specifies one of three economic objectives over a candidate $(v, s)$ (ad variant $v$, scope $s$):
 
-$$\text{CI}_{95\%} = \frac{\hat{p} + \frac{z^2}{2n} \pm z\sqrt{\frac{\hat{p}(1-\hat{p})}{n} + \frac{z^2}{4n^2}}}{1 + \frac{z^2}{n}}, \quad z = 1.96$$
+1. **Cost per Outcome (`cost_per_outcome`)**: Minimize acquisition cost per confirmed qualifying outcome:
+   $$\text{CPA}(v, s) = \begin{cases} \dfrac{\text{Spend}_{v,s}}{\text{Outcomes}_{v,s}} & \text{if } \text{Outcomes}_{v,s} > 0 \\ \text{null (unavailable)} & \text{if } \text{Outcomes}_{v,s} = 0 \end{cases}$$
+2. **Maximize Confirmed Outcomes (`max_confirmed_outcomes`)**: Maximize total confirmed outcomes $\sum_{v,s} \text{Outcomes}_{v,s}$ subject to spend caps and secondary limits.
+3. **Net Contribution (`net_value`)**: Maximize economic profit after unit value and per-order incentive costs:
+   $$\text{NetValue}(v, s) = \text{Outcomes}_{v,s} \times (\text{outcome\_value\_usd} - \text{incentive\_cost\_usd}) - \text{Spend}_{v,s}$$
+   For **full-budget reservation blocks** (where the client must choose at most one alternative at price $B$), projected whole outcomes are $\left\lfloor B \times \frac{\text{Outcomes}_{v,s}}{\text{Spend}_{v,s}} \right\rfloor$, and the placement is left unallocated if $\text{NetValue} \le 0$.
 
-This lets the agent see when a passing variant sits dangerously close to the secondary limit ceiling and reason about uncertainty.
+### 5.3 Uncertainty Quantification (Wilson Score vs. Wald Interval)
+In marketing cohorts with small denominators (e.g., $n = 25$ reviewed installs), a point estimate like $\hat{p} = 1/25 = 4.0\%$ has substantial sampling uncertainty.
 
-### 5.4 A/B Hypothesis Testing (Two-Proportion Z-Test & Fisher's Exact Test)
-For completed A/B comparisons (`ab_tools.py`), `run_ab_analysis` evaluates whether differences between Control ($A$) and Treatment ($B$) are statistically significant rather than random noise:
-- **Pooled Two-Proportion Z-Test**: Tests $H_0: p_A = p_B$ using the pooled standard error $\text{SE}_{\text{pool}} = \sqrt{\hat{p}(1-\hat{p})(\frac{1}{n_A} + \frac{1}{n_B})}$.
-- **Fisher's Exact Test**: Computes the exact hypergeometric $p$-value from the $2 \times 2$ contingency table, which remains valid even when cell counts are small ($n < 30$).
-- **Unpooled 95% CI for Lift**: Reports $[(\hat{p}_B - \hat{p}_A) \pm 1.96 \cdot \text{SE}_{\text{unpooled}}]$.
-- **Confounding & Power Checks**: Verifies equal spend exposure ($\frac{\min(\text{spend}_A, \text{spend}_B)}{\max(\text{spend}_A, \text{spend}_B)} \ge 0.90$) and flags underpowered tests ($n < 30$ or non-significant small effects) so the agent proposes a properly powered follow-up test instead of overclaiming.
+A naive **Wald interval** ($\hat{p} \pm z\sqrt{\frac{\hat{p}(1-\hat{p})}{n}}$) breaks down near $0\%$ or $100\%$—for example, $0/20 = 0\%$ produces a $[0\%, 0\%]$ interval, falsely implying zero uncertainty. Therefore, `compute_scope_metrics_summary` computes a **95% Wilson Score Confidence Interval**:
+
+$$\text{CI}_{95\%} = \frac{\hat{p} + \frac{z^2}{2n} \pm z\sqrt{\frac{\hat{p}(1-\hat{p})}{n} + \frac{z^2}{4n^2}}}{1 + \frac{z^2}{n}}, \qquad z = \Phi^{-1}(0.975) \approx 1.96$$
+
+**Bayesian Interpretation:** The Wilson center $\frac{k + z^2/2}{n + z^2}$ acts like a **Beta-Binomial shrinkage estimator** with a $\text{Beta}(z^2/2, z^2/2) \approx \text{Beta}(1.92, 1.92)$ prior, pulling extreme $0\%$ or $100\%$ rates smoothly toward $50\%$ when $n$ is tiny while converging to $\hat{p}$ as $n \to \infty$. This allows the agent to see when a variant sits close to the secondary limit ceiling and spread budget or flag risk accordingly.
+
+### 5.4 A/B Hypothesis Testing, Power, & Confounding
+For completed A/B comparisons (`ab_tools.py`), `run_ab_analysis` evaluates whether differences between Control ($A$) and Treatment ($B$) reflect true causal lift rather than sampling noise:
+
+1. **Pooled Two-Proportion Z-Test**: Tests $H_0: p_A = p_B$ against $H_1: p_A \neq p_B$ using the pooled proportion $\hat{p} = \frac{k_A + k_B}{n_A + n_B}$:
+   $$Z = \frac{\hat{p}_B - \hat{p}_A}{\sqrt{\hat{p}(1-\hat{p})\left(\frac{1}{n_A} + \frac{1}{n_B}\right)}}, \qquad p_{\text{z}} = 2\bigl(1 - \Phi(|Z|)\bigr)$$
+2. **Fisher's Exact Test**: Computes the exact hypergeometric $p$-value from the $2 \times 2$ contingency table without relying on normal approximations, remaining exact even when cell counts are small ($n < 30$):
+   $$p_{\text{Fisher}} = \sum_{\text{extreme}} \frac{\binom{k_A + k_B}{k_A}\binom{(n_A - k_A) + (n_B - k_B)}{n_A - k_A}}{\binom{n_A + n_B}{n_A}}$$
+3. **Unpooled 95% Confidence Interval for Lift**: Quantifies the plausible range of the true difference $\Delta = p_B - p_A$:
+   $$\text{CI}_{95\%}(\Delta) = (\hat{p}_B - \hat{p}_A) \pm 1.96 \sqrt{\frac{\hat{p}_A(1-\hat{p}_A)}{n_A} + \frac{\hat{p}_B(1-\hat{p}_B)}{n_B}}$$
+4. **Equal-Exposure & Power Diagnostics**:
+   - **Spend Balance**: Checks $\frac{\min(\text{Spend}_A, \text{Spend}_B)}{\max(\text{Spend}_A, \text{Spend}_B)} \ge 0.90$ to detect exposure confounding.
+   - **Statistical Power**: Flags tests with $\min(n_A, n_B) < 30$ or non-significant small effects as `underpowered_or_inconclusive`. By standard two-proportion power analysis ($\alpha=0.05, 1-\beta=0.80$), detecting a lift $\Delta$ requires roughly $n \approx \frac{16 \bar{p}(1-\bar{p})}{\Delta^2}$ observations per arm.
+   - **Attribution Isolation**: A specific creative element (e.g., "cup count") is credited *only* when the test holds all other variables (flavor, copy, CTA, audience, placement, dates, spend) fixed; multi-variable changes are reported as full-variant comparisons and paired with a proposed single-variable follow-up test.
 
 ### 5.5 Constrained Budget Allocation & Neuro-Symbolic Verification
-Conceptually, the allocation problem is a **bounded knapsack / constrained resource allocation**:
-- **Decision variables**: $a_{v,s} \ge 0$ (USD allocated to variant $v$ in scope $s$) and $u \ge 0$ (unallocated budget).
-- **Hard constraints**:
-  1. $\sum_{v,s} a_{v,s} + u = B$ (exact budget reconciliation).
-  2. $a_{v,s} = 0$ if $\text{eligible}(s) \neq 1$, $\text{ad\_source}(v) \neq \text{campaign}$, or secondary metric is `pending` / fails limit.
-  3. $\sum_v a_{v,s} \le \text{cap}(s)$ and $a_{v,s} \le \text{ad\_limit}(v,s)$.
-- **Why Neuro-Symbolic?**: Pure optimization cannot read campaign briefs, inspect video keyframes, or design A/B tests; pure LLMs occasionally hallucinate arithmetic or violate caps. Combining an **LLM/VLM planner** with a **deterministic constraint verifier + repair loop** achieves both semantic reasoning and 100% invariant compliance.
+Formally, the budget allocation step is a **constrained resource allocation / bounded knapsack problem**:
+
+- **Decision Variables**: $a_{v,s} \ge 0$ (USD allocated to variant $v$ in scope $s$) and $u \ge 0$ (unallocated budget).
+- **Hard Invariants**:
+  1. **Exact Budget Conservation**: $\sum_{v,s} a_{v,s} + u = B$ (to within $\$0.01$).
+  2. **Eligibility & Peer Exclusion**: $a_{v,s} = 0$ if $\text{eligible}(s) \neq 1$, $\text{closed}(s) = \text{true}$, or $\text{ad\_source}(v) \neq \text{"campaign"}$.
+  3. **Secondary Metric Gate**: $a_{v,s} = 0$ unless the secondary report is `confirmed` by `as_of` and satisfies `meets_limit == true` under the request's operator ($\le$ or $\ge$).
+  4. **Hierarchical Spend Caps**:
+     $$\sum_v a_{v,s} \le \text{scope.max\_spend\_usd}(s), \qquad a_{v,s} \le \min\bigl(\text{scope.max\_spend\_usd}(s),\ \text{ad\_limit.max\_spend\_usd}(v, s)\bigr)$$
+  5. **Temporal Soundness**: Every cited `source_id` must exist in the dataset and satisfy $\text{date}(\text{source\_id}) \le \text{as\_of}$.
+
+**Why Neuro-Symbolic Architecture?**
+Pure mathematical optimizers cannot read unstructured campaign briefs, interpret visual video frames, or design controlled A/B tests; conversely, pure LLMs can occasionally miscalculate totals or overlook a $\$0$ `ad_limit`. By pairing an **LLM/VLM planner** ($\text{Agent}$) with a **deterministic constraint verifier** ($\text{Validator}$) and bounded repair loop ($\text{Agent} \to \text{Validator} \to \text{Repair}^{\le 2} \to \text{SafeFallback}$), the system guarantees **semantic richness** alongside **100% invariant compliance**.
 
 ### 5.6 Multimodal Video & Creative Grounding
 When a request asks for creative edits or video hook improvements, the agent combines quantitative segment telemetry with visual VLM inspection:
